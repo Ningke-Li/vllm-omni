@@ -3739,9 +3739,27 @@ class TestTTSAsyncOffloading:
         )
         qwen3_tts_server._estimate_prompt_len_async = mocker.AsyncMock(return_value=512)
         request = OpenAICreateSpeechRequest(input="hello")
-        asyncio.run(qwen3_tts_server._prepare_speech_generation(request))
+        _, generator, _ = asyncio.run(qwen3_tts_server._prepare_speech_generation(request))
         qwen3_tts_server._build_tts_params.assert_called_once()
         qwen3_tts_server._estimate_prompt_len_async.assert_awaited_once()
+        assert generator == "generator"
+
+    def test_prepare_speech_generation_wraps_explicit_qwen3_seed(self, qwen3_tts_server, mocker: MockerFixture):
+        qwen3_tts_server.engine_client.default_sampling_params_list[0].extra_args = None
+        qwen3_tts_server._adapter.validate = mocker.MagicMock(return_value=None)
+        qwen3_tts_server._build_tts_params = mocker.MagicMock(
+            return_value={"text": ["hello"], "task_type": ["CustomVoice"], "speaker": ["Vivian"]}
+        )
+        qwen3_tts_server._estimate_prompt_len_async = mocker.AsyncMock(return_value=512)
+
+        async def prepare_and_close():
+            _, generator, _ = await qwen3_tts_server._prepare_speech_generation(
+                OpenAICreateSpeechRequest(input="hello", seed=42)
+            )
+            assert hasattr(generator, "__aiter__")
+            await generator.aclose()
+
+        asyncio.run(prepare_and_close())
 
     def test_prepare_speech_generation_qwen3_default_seed_sets_tts_local_seed(
         self, qwen3_tts_server, mocker: MockerFixture
@@ -3763,6 +3781,65 @@ class TestTTSAsyncOffloading:
         assert stage0_params.seed == 42
         assert stage0_params.extra_args["tts_local_seed"] == 42
         assert qwen3_tts_server.engine_client.default_sampling_params_list[0].extra_args is None
+
+    @pytest.mark.asyncio
+    async def test_seeded_qwen3_tts_generators_are_serialized(self, qwen3_tts_server):
+        active = 0
+        max_active = 0
+
+        async def source(label):
+            nonlocal active, max_active
+            active += 1
+            max_active = max(max_active, active)
+            try:
+                await asyncio.sleep(0.01)
+                yield label
+                await asyncio.sleep(0.01)
+            finally:
+                active -= 1
+
+        async def consume(label):
+            return [
+                item
+                async for item in qwen3_tts_server._isolate_seeded_qwen3_tts_generation(
+                    source(label), f"speech-{label}"
+                )
+            ]
+
+        results = await asyncio.gather(*(consume(label) for label in range(4)))
+
+        assert results == [[0], [1], [2], [3]]
+        assert max_active == 1
+
+    @pytest.mark.asyncio
+    async def test_seeded_qwen3_tts_lock_releases_on_cancellation(self, qwen3_tts_server):
+        entered = asyncio.Event()
+
+        async def blocked_source():
+            entered.set()
+            await asyncio.Event().wait()
+            yield "unreachable"
+
+        async def consume_blocked():
+            async for _ in qwen3_tts_server._isolate_seeded_qwen3_tts_generation(blocked_source(), "speech-blocked"):
+                pass
+
+        blocked_task = asyncio.create_task(consume_blocked())
+        await entered.wait()
+        blocked_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await blocked_task
+
+        async def next_source():
+            yield "ok"
+
+        async def consume_next():
+            return [
+                item
+                async for item in qwen3_tts_server._isolate_seeded_qwen3_tts_generation(next_source(), "speech-next")
+            ]
+
+        assert await asyncio.wait_for(consume_next(), timeout=1) == ["ok"]
 
     def test_prepare_speech_generation_uses_adapter_model_type_label(
         self,

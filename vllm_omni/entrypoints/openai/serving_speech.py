@@ -3328,12 +3328,38 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
             sampling_params_list=sampling_params_list,
             output_modalities=["audio"],
         )
+        if self._tts_model_type == "qwen3_tts" and request.seed is not None:
+            generator = self._isolate_seeded_qwen3_tts_generation(generator, request_id)
         self._track_ref_audio_artifact_warmup(
             request_id,
             qwen3_ref_audio_warmup_artifact_key,
             x_vector_only=self._tts_x_vector_only(tts_params),
         )
         return request_id, generator, tts_params
+
+    async def _isolate_seeded_qwen3_tts_generation(self, generator, request_id: str):
+        """Keep explicit-seed Qwen3-TTS execution batch-invariant.
+
+        Per-request generators isolate RNG streams, but they cannot make
+        bfloat16 Talker hidden states invariant to the scheduler's batch shape.
+        Those small hidden-state changes alter residual-code probabilities and
+        can select different codec tokens with the same random draws. Since the
+        speech API promises reproducible output when ``seed`` is provided, run
+        explicit-seed Qwen3-TTS generators one at a time. Unseeded requests keep
+        the normal high-concurrency path.
+
+        The lock covers generator consumption rather than request preparation,
+        so reference-audio decoding can still overlap. ``async with`` also
+        releases the lock on cancellation or engine errors.
+        """
+        lock = getattr(self, "_qwen3_tts_seed_generation_lock", None)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._qwen3_tts_seed_generation_lock = lock
+        async with lock:
+            logger.debug("Running isolated seeded Qwen3-TTS request %s", request_id)
+            async for output in generator:
+                yield output
 
     async def _generate_pcm_chunks(self, generator, request_id: str, *, include_sample_rate: bool = False):
         """Yield raw PCM byte chunks from the engine generator.
