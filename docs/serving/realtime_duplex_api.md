@@ -594,6 +594,17 @@ To adjust these settings, edit the Code2Wav stage's `additional_config`
 in a copy of `minicpmo_5_5.yaml` and pass it to `--deploy-config`.
 For FP32, set `tts_flow_fp16` and `tts_hift_fp16` to `false`.
 To reduce startup memory, set `tts_warmup_variable_chunks: false`.
+To limit the vocoder's cached graphs, set `tts_flow_max_cuda_graphs` (default
+192) and `tts_hift_max_cuda_graphs` (default 64). Each new reply or reference
+length can add graphs. Once a limit is reached, new shapes run eagerly while
+captured shapes still replay. A limit of 0 runs that part eagerly.
+Warmup graphs count toward both limits. Variable-chunk warmup alone captures
+89 Flow graphs, so set `tts_warmup_variable_chunks: false` when lowering the
+Flow limit. The limits count graphs, whose sizes vary, so they do not
+guarantee a memory ceiling. For example, with all three stages on one 96 GB GPU
+and KV caches of 4 GiB for the Thinker and 1 GiB for the Talker, limits of 12
+Flow and 16 HiFT graphs ran two sessions for 18.5 minutes. See
+[#13454](https://github.com/vllm-project/vllm-omni/issues/13454).
 To disable graph capture entirely for the vocoder, set
 `tts_causal_cuda_graphs: false`. This also disables FP16 HiFT and graph warmup.
 
@@ -809,7 +820,7 @@ worker with graph replay disabled.
 
 The standard duplex profile enables FP16 Flow. Set stage 2
 `additional_config.tts_flow_fp16` to `false` for an FP32 comparison.
-The CUDA graph flag has no effect on Ascend. Changing precision can change
+The CUDA graph options have no effect on Ascend. Changing precision can change
 speech quality. Compare outputs on your own prompts before deployment.
 
 #### Ascend duplex recipes

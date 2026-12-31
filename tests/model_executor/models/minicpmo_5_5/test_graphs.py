@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import gc
+import sys
 from contextlib import nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
@@ -9,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm_omni.model_executor.models.minicpmo_5_5.causal_graphs import _istft, _prepare_hift
+from vllm_omni.model_executor.models.minicpmo_5_5.causal_graphs import _istft, _prepare_hift, enable_causal_graphs
 from vllm_omni.model_executor.models.minicpmo_5_5.duplex.vision import encode_uniform_frames
 from vllm_omni.model_executor.models.minicpmo_5_5.graphs import UnitGraphs, _Replay
 
@@ -285,6 +286,115 @@ def test_flow_graph_limit_and_non_tensor_cache_fallback(monkeypatch, mocker):
     wrapped.inference_chunk(token, spk, mixed, False, 10)
     flow.inference_chunk.assert_called_once_with(token=token, spk=spk, cache=mixed, last_chunk=False, n_timesteps=10)
     run.assert_called_once()
+
+
+@pytest.fixture
+def causal_decoder():
+    hift = torch.nn.Module()
+    hift.conv_pre = torch.nn.Conv1d(1, 1, 1)
+    hift.stft_window = torch.hann_window(16)
+    hift.istft_params = {"n_fft": 16, "hop_len": 4}
+    hift.decode = lambda mel, source, finalize: mel
+    estimator = SimpleNamespace(t_embedder=SimpleNamespace(frequency_embedding_size=4))
+    flow = SimpleNamespace(
+        encoder=SimpleNamespace(forward_chunk=lambda x: x),
+        decoder=SimpleNamespace(estimator=estimator, cnn_cache_buffer=torch.zeros(1), att_cache_buffer=torch.zeros(1)),
+    )
+    return SimpleNamespace(
+        flow=flow,
+        hift=hift,
+        n_timesteps=1,
+        prefix_wave_notch=None,
+        bounded_vocoder=SimpleNamespace(),
+        device=torch.device("cpu"),
+    )
+
+
+@pytest.fixture
+def fake_cuda_capture(monkeypatch, mocker):
+    monkeypatch.setattr(torch.Tensor, "is_cuda", True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: mocker.Mock())
+    monkeypatch.setattr(torch.cuda, "Stream", lambda **kw: mocker.Mock())
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
+    monkeypatch.setattr(torch.cuda, "graph_pool_handle", lambda: "pool0")
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", lambda: mocker.Mock())
+
+
+@pytest.mark.parametrize("name", ["max_flow_graphs", "max_hift_graphs"])
+def test_vocoder_rejects_negative_graph_limits(tmp_path, name):
+    from vllm_omni.model_executor.models.minicpmo_5_5.code2wav import CausalVocoder
+
+    with pytest.raises(ValueError, match="graph limits"):
+        CausalVocoder(tmp_path, **{name: -1})
+
+
+@pytest.mark.parametrize("full", ["flow", "hift"])
+def test_vocoder_graph_limits_are_independent(causal_decoder, fake_cuda_capture, mocker, full):
+    native = {
+        "flow": mocker.Mock(side_effect=lambda token, spk, cache, **kw: (token, cache)),
+        "hift": mocker.Mock(side_effect=lambda mel, source, finalize: mel),
+    }
+    causal_decoder.flow.inference_chunk = native["flow"]
+    causal_decoder.hift.decode = native["hift"]
+    limits = {"flow": 3, "hift": 3, full: 1}
+    enable_causal_graphs(causal_decoder, max_flow_graphs=limits["flow"], max_hift_graphs=limits["hift"])
+
+    def eager_calls(name, frames):
+        x = torch.zeros(1, frames)
+        native[name].reset_mock()
+        for _ in range(5):
+            if name == "flow":
+                causal_decoder.flow.inference_chunk(x, x, {"history": x})
+            else:
+                causal_decoder.bounded_vocoder.model.decode(x, x)
+        return native[name].call_count
+
+    other = "hift" if full == "flow" else "flow"
+    captured, replayed, eager = 3, 0, 5
+    assert eager_calls(full, 4) == captured
+    assert eager_calls(full, 5) == eager
+    assert eager_calls(full, 4) == replayed
+    assert [eager_calls(other, frames) for frames in (4, 5, 6)] == [captured] * 3
+    assert [eager_calls(other, frames) for frames in (4, 5, 6)] == [replayed] * 3
+    assert eager_calls(full, 5) == eager
+
+
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        ({}, {"causal Flow": 192, "causal HiFT": 64}),
+        (
+            {"tts_flow_max_cuda_graphs": 12, "tts_hift_max_cuda_graphs": 16},
+            {"causal Flow": 12, "causal HiFT": 16},
+        ),
+        ({"tts_flow_max_cuda_graphs": 12}, {"causal Flow": 12, "causal HiFT": 64}),
+    ],
+)
+def test_vocoder_graph_limits_apply_before_warmup(tmp_path, monkeypatch, causal_decoder, options, expected):
+    from vllm_omni.model_executor.models.minicpmo_5_5 import causal_graphs, code2wav
+
+    monkeypatch.setitem(sys.modules, "stepaudio2", SimpleNamespace(Token2wav=lambda *args, **kwargs: causal_decoder))
+    monkeypatch.setattr(code2wav, "current_omni_platform", SimpleNamespace(is_npu=lambda: False))
+    limits, at_warmup = {}, []
+
+    def record(name, limit):
+        limits[name] = limit
+        return UnitGraphs(name, limit)
+
+    monkeypatch.setattr(causal_graphs, "UnitGraphs", record)
+    monkeypatch.setattr(code2wav.CausalVocoder, "_warmup", lambda self, *args, **kwargs: at_warmup.append(dict(limits)))
+    (tmp_path / "assets").mkdir()
+    (tmp_path / "assets" / "ref_audio_en.wav").touch()
+    model = code2wav.MiniCPMO55Code2Wav.__new__(code2wav.MiniCPMO55Code2Wav)
+    model.backend = model._model_revision = model._prompt_wav_override = None
+    model.model_path = str(tmp_path)
+    model.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(session_mode="duplex"),
+        additional_config={"tts_causal_cuda_graphs": True, **options},
+    )
+    model._build_backend()
+    assert at_warmup == [expected]
 
 
 def test_flow_graph_round_trips_cache_by_name(monkeypatch, mocker):

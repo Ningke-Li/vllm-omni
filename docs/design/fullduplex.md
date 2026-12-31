@@ -3185,6 +3185,7 @@ The default profile enables both `tts_causal_cuda_graphs` and
 for the bundled voice. The extra graph buffers
 can exhaust the GPU shared with the Talker, especially in FP32.
 Other reference lengths may still need new graphs.
+Set `tts_flow_max_cuda_graphs` and `tts_hift_max_cuda_graphs` to limit them.
 On CUDA MRv2, the n-gram configuration on stage 1 reserves the output
 slots for the synchronous Talker loop. The Talker samples each frame
 autoregressively and stops at the first stop control.

@@ -11,6 +11,9 @@ from torch.nn.utils import parametrize
 from ..minicpmo_4_5.code2wav.token2wav import _timestep_frequencies, _undecorate_dynamo
 from .graphs import UnitGraphs
 
+MAX_FLOW_GRAPHS = 192
+MAX_HIFT_GRAPHS = 64
+
 
 def _istft(magnitude: torch.Tensor, phase: torch.Tensor, window: torch.Tensor, hop: int) -> torch.Tensor:
     """Centered periodic Hann synthesis without torch.istft's device-to-host NOLA check."""
@@ -29,9 +32,9 @@ def _istft(magnitude: torch.Tensor, phase: torch.Tensor, window: torch.Tensor, h
 
 
 class _Flow:
-    def __init__(self, flow):
+    def __init__(self, flow, max_graphs: int = MAX_FLOW_GRAPHS):
         self.flow = flow
-        self.graphs = UnitGraphs("causal Flow", 192)
+        self.graphs = UnitGraphs("causal Flow", max_graphs)
 
     def install(self, decoder) -> None:
         """Prepare Step-Audio2 once and wrap only its streaming inference call."""
@@ -101,7 +104,13 @@ def _prepare_hift(hift, *, hift_fp16: bool):
     return model
 
 
-def enable_causal_graphs(decoder, *, hift_fp16: bool = False) -> None:
+def enable_causal_graphs(
+    decoder,
+    *,
+    hift_fp16: bool = False,
+    max_flow_graphs: int = MAX_FLOW_GRAPHS,
+    max_hift_graphs: int = MAX_HIFT_GRAPHS,
+) -> None:
     """Keep setup, history trimming, pitch/phase, silence gating and final flush in the native implementation."""
     model = _prepare_hift(decoder.hift, hift_fp16=hift_fp16)
     hop = model.istft_params["hop_len"]
@@ -109,7 +118,7 @@ def enable_causal_graphs(decoder, *, hift_fp16: bool = False) -> None:
         raise ValueError("Expected MiniCPM-o 5.5 causal HiFT's 16-point transform and 4-sample hop")
     model._istft = lambda magnitude, phase: _istft(magnitude.float(), phase.float(), model.stft_window, hop)
     decode = model.decode
-    graphs = UnitGraphs("causal HiFT", 64)
+    graphs = UnitGraphs("causal HiFT", max_hift_graphs)
 
     def decode_chunk(x, s, finalize=True):
         def synthesize(mel, source):
@@ -122,4 +131,4 @@ def enable_causal_graphs(decoder, *, hift_fp16: bool = False) -> None:
     model.decode = decode_chunk
     decoder.bounded_vocoder.model = model
     decoder.bounded_vocoder.block_frames = 50
-    _Flow(decoder.flow).install(decoder)
+    _Flow(decoder.flow, max_flow_graphs).install(decoder)

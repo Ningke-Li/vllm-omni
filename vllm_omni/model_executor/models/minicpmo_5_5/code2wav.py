@@ -19,6 +19,8 @@ from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_code2wav import (
 )
 from vllm_omni.platforms import current_omni_platform
 
+from .causal_graphs import MAX_FLOW_GRAPHS, MAX_HIFT_GRAPHS, enable_causal_graphs
+
 SAMPLE_RATE = 24000
 SILENCE_CODE = 4218
 CODES_PER_SECOND = 25
@@ -54,6 +56,8 @@ class CausalVocoder:
         cuda_graphs: bool = False,
         hift_fp16: bool = False,
         warmup_variable_chunks: bool = False,
+        max_flow_graphs: int = MAX_FLOW_GRAPHS,
+        max_hift_graphs: int = MAX_HIFT_GRAPHS,
         stream_block_frames: int = CODES_PER_SECOND,
         first_flush_min: int = FIRST_FLUSH_MIN,
     ):
@@ -63,6 +67,8 @@ class CausalVocoder:
             raise ValueError("Expected a causal block of 13 to 25 frames")
         if not 8 <= first_flush_min <= stream_block_frames:
             raise ValueError("First flush must cover the causal delay and fit in a streaming block")
+        if min(max_flow_graphs, max_hift_graphs) < 0:
+            raise ValueError("The vocoder graph limits must not be negative.")
         self._first_flush_min = first_flush_min
         self._stream_block_frames = stream_block_frames
         self._cache_setup = cache_setup
@@ -79,10 +85,13 @@ class CausalVocoder:
         self.decoder.prefix_wave_notch = (6, 1.5) if silence_prefix else None
         self._size_solver_workspace()
         if cuda_graphs:
-            from .causal_graphs import enable_causal_graphs
-
             with set_default_torch_dtype(torch.float32):
-                enable_causal_graphs(self.decoder, hift_fp16=hift_fp16)
+                enable_causal_graphs(
+                    self.decoder,
+                    hift_fp16=hift_fp16,
+                    max_flow_graphs=max_flow_graphs,
+                    max_hift_graphs=max_hift_graphs,
+                )
                 reference = model_path.parent / "ref_audio_en.wav"
                 if reference.is_file():
                     self._warmup(str(reference), variable_chunks=warmup_variable_chunks)
@@ -290,6 +299,8 @@ class MiniCPMO55Code2Wav(MiniCPMO45Code2Wav):
                 cuda_graphs=not is_npu and options.get("tts_causal_cuda_graphs", False),
                 hift_fp16=options.get("tts_hift_fp16", False),
                 warmup_variable_chunks=options.get("tts_warmup_variable_chunks", False),
+                max_flow_graphs=int(options.get("tts_flow_max_cuda_graphs", MAX_FLOW_GRAPHS)),
+                max_hift_graphs=int(options.get("tts_hift_max_cuda_graphs", MAX_HIFT_GRAPHS)),
                 stream_block_frames=int(
                     connector.get("codec_first_chunk_frames", connector.get("codec_chunk_frames", CODES_PER_SECOND))
                 ),
